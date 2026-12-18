@@ -1,31 +1,31 @@
-# 32 Road Networks entry: multi-source shortest paths per map.
-# Only the reachable count and the distance sum are reported, so each
-# map is solved with one Dijkstra run seeded from all of its hubs.
-# Speed choices, all standard library:
-#   * the whole input is parsed in one C-level map(int, split),
-#   * roads are packed into single ints (target << 20 | length) in
-#     per-node lists, self-loops dropped while building,
-#   * heap entries are packed ints (distance << 13 | node) pushed via
-#     the C _heapq module, skipping heapq.py's compile cost per run,
-#   * maps whose longest road is tiny use Dial's circular buckets
-#     instead of a heap, and all-zero maps degrade to plain DFS.
+# 32 Road Networks: per map, report how many towns are reachable
+# from its hubs and the sum of their shortest distances. One
+# multi-source search per map answers both numbers.
+# Speed choices, standard library only:
+#   * parse the whole input with one C-level map(int, split),
+#   * pack each road into one int (target << 20 | length),
+#     dropping self-loops while the adjacency lists are built,
+#   * pack heap entries as ints (distance << 13 | node) and drive
+#     them through the C _heapq module directly,
+#   * maps with tiny road lengths use Dial's circular buckets,
+#     and all-zero maps degrade to a plain reachability walk.
 import os
 from _heapq import heapify, heappop, heappush
 
 INF = 1 << 62
 
 
-def heap_solve(adj, hubs, n):
-    """Dijkstra from every hub at once; returns (count, dist_sum)."""
+def dijkstra(adj, hubs, n):
+    """Multi-source Dijkstra; returns (reachable, distance_sum)."""
     dist = [INF] * n
     heap = []
     for h in hubs:
         dist[h] = 0
         heap.append(h)
-    # Packed entries sort by distance first, so hub ids alone are
-    # zero-distance entries; heapify puts them in heap order.
+    # A bare hub id is a packed zero-distance entry, since packed
+    # entries order by distance first; heapify arranges them.
     heapify(heap)
-    count = 0
+    reached = 0
     total = 0
     push = heappush
     pop = heappop
@@ -35,9 +35,9 @@ def heap_solve(adj, hubs, n):
         u = entry & 8191
         if d != dist[u]:
             continue
-        count += 1
+        reached += 1
         total += d
-        if count == n:
+        if reached == n:
             break
         for packed in adj[u]:
             v = packed >> 20
@@ -45,14 +45,14 @@ def heap_solve(adj, hubs, n):
             if nd < dist[v]:
                 dist[v] = nd
                 push(heap, (nd << 13) | v)
-    return count, total
+    return reached, total
 
 
-def dial_solve(adj, hubs, n, maxw):
-    """Dial's algorithm: circular buckets spanning the live window.
+def dial(adj, hubs, n, maxw):
+    """Dial's algorithm over a ring of maxw + 1 buckets.
 
-    Every tentative distance lies within maxw of the smallest unsettled
-    one, so maxw + 1 buckets in a ring are enough.
+    Tentative distances always sit within maxw of the smallest
+    unsettled distance, so the ring never wraps onto live data.
     """
     width = maxw + 1
     buckets = [[] for _ in range(width)]
@@ -61,7 +61,7 @@ def dial_solve(adj, hubs, n, maxw):
         dist[h] = 0
         buckets[0].append(h)
     queued = len(hubs)
-    count = 0
+    reached = 0
     total = 0
     d = 0
     while queued:
@@ -73,9 +73,9 @@ def dial_solve(adj, hubs, n, maxw):
         queued -= 1
         if dist[u] != d:
             continue
-        count += 1
+        reached += 1
         total += d
-        if count == n:
+        if reached == n:
             break
         for packed in adj[u]:
             v = packed >> 20
@@ -84,30 +84,30 @@ def dial_solve(adj, hubs, n, maxw):
                 dist[v] = nd
                 buckets[nd % width].append(v)
                 queued += 1
-    return count, total
+    return reached, total
 
 
-def zero_solve(adj, hubs, n):
-    """All roads have length 0: reachability is the whole answer."""
+def reachability(adj, hubs, n):
+    """Every road is length 0, so counting reachable towns is all."""
     seen = bytearray(n)
     stack = []
     for h in hubs:
         seen[h] = 1
         stack.append(h)
-    count = 0
+    reached = 0
     while stack:
         u = stack.pop()
-        count += 1
+        reached += 1
         for packed in adj[u]:
             v = packed >> 20
             if not seen[v]:
                 seen[v] = 1
                 stack.append(v)
-    return count, 0
+    return reached, 0
 
 
 def solve_map(nums, pos):
-    """Solve one map starting at nums[pos]; return (line, next_pos)."""
+    """Solve the map at nums[pos]; return (output_line, next_pos)."""
     n = nums[pos]
     m = nums[pos + 1]
     s = nums[pos + 2]
@@ -120,18 +120,18 @@ def solve_map(nums, pos):
     if m == 0:
         return f"{s} 0", pos
     adj = [[] for _ in range(n)]
-    it = iter(nums[pos:edge_end])
-    for u, v, w in zip(it, it, it):
+    triples = iter(nums[pos:edge_end])
+    for u, v, w in zip(triples, triples, triples):
         if u != v:
             adj[u].append((v << 20) | w)
     maxw = max(nums[pos + 2:edge_end:3])
     if maxw == 0:
-        count, total = zero_solve(adj, hubs, n)
+        reached, total = reachability(adj, hubs, n)
     elif maxw <= 16 and n * maxw <= 131072:
-        count, total = dial_solve(adj, hubs, n, maxw)
+        reached, total = dial(adj, hubs, n, maxw)
     else:
-        count, total = heap_solve(adj, hubs, n)
-    return f"{count} {total}", edge_end
+        reached, total = dijkstra(adj, hubs, n)
+    return f"{reached} {total}", edge_end
 
 
 def main():
@@ -141,10 +141,11 @@ def main():
     with open(os.path.join(in_dir, name), "rb") as fh:
         nums = list(map(int, fh.read().split()))
     lines = []
+    append = lines.append
     pos = 1
-    for _ in range(nums[0]):
+    for _ in range(nums[0] if nums else 0):
         line, pos = solve_map(nums, pos)
-        lines.append(line)
+        append(line)
     out_path = os.path.join(out_dir, name[:-3] + ".out")
     with open(out_path, "wb") as fh:
         fh.write(("\n".join(lines) + "\n").encode())
